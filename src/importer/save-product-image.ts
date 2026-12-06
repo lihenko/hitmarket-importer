@@ -1,70 +1,37 @@
-import {
-  mkdir,
-  writeFile,
-} from "node:fs/promises";
-
-import path from "node:path";
-
 import sharp from "sharp";
 
+import {
+  HeadObjectCommand,
+  PutObjectCommand,
+  S3Client,
+} from "@aws-sdk/client-s3";
+
 
 /**
  * ============================================================
- * POWERBANK PROJECT
+ * SAVE PRODUCT IMAGE → CLOUDFLARE R2
  * ============================================================
  *
- * Структура:
+ * Зображення більше НЕ зберігаються в powerbank-landing/public.
+ * Тепер вони:
  *
- * 2026/
- * ├── hitmarket-importer/
- * └── powerbank-landing/
+ *   1. завантажуються від постачальника
+ *   2. перевіряються на мінімальний розмір
+ *   3. зменшуються до MAX_IMAGE_WIDTH і конвертуються у WebP
+ *   4. вантажаться в R2 bucket
  *
- * Зображення:
+ * Функція повертає повний публічний URL:
  *
- * powerbank-landing/public/products
+ *   https://img.hitmarket.in.ua/products/example.webp
  *
- * Шлях визначаємо відносно importer.
+ * Потрібні змінні середовища (.env):
+ *
+ *   R2_ACCOUNT_ID
+ *   R2_ACCESS_KEY_ID
+ *   R2_SECRET_ACCESS_KEY
+ *   R2_BUCKET
+ *   R2_PUBLIC_URL
  */
-
-
-/**
- * Поточний файл:
- *
- * hitmarket-importer/src/importer/save-product-image.ts
- *
- * Потрібно піднятися:
- *
- * save-product-image.ts
- *        ↓
- * importer
- *        ↓
- * src
- *        ↓
- * hitmarket-importer
- *
- * Потім:
- *
- * ../..
- *
- * і перейти в powerbank-landing.
- */
-const POWERBANK_PROJECT_DIR =
-  path.resolve(
-    process.cwd(),
-    "..",
-    "powerbank-landing"
-  );
-
-
-/**
- * Директорія для зображень товарів.
- */
-const PRODUCTS_DIR =
-  path.join(
-    POWERBANK_PROJECT_DIR,
-    "public",
-    "products"
-  );
 
 
 /**
@@ -75,26 +42,163 @@ const MIN_IMAGE_HEIGHT = 400;
 
 
 /**
+ * Максимальна ширина збереженого зображення.
+ * Більші зменшуються, менші не збільшуються.
+ */
+const MAX_IMAGE_WIDTH = 1200;
+
+
+/**
+ * Якість WebP.
+ */
+const WEBP_QUALITY = 80;
+
+
+/**
+ * Папка (префікс) усередині bucket.
+ */
+const R2_PREFIX = "products";
+
+
+/**
+ * ============================================================
+ * ENV
+ * ============================================================
+ *
+ * Читаємо змінні в момент першого виклику, а не при імпорті,
+ * щоб .env встиг завантажитись.
+ */
+
+function requireEnv(name: string): string {
+
+  const value = process.env[name];
+
+  if (!value) {
+
+    throw new Error(
+      `Missing environment variable: ${name}`
+    );
+
+  }
+
+  return value;
+}
+
+
+let s3Client: S3Client | null = null;
+
+
+function getS3Client(): S3Client {
+
+  if (!s3Client) {
+
+    const accountId =
+      requireEnv("R2_ACCOUNT_ID");
+
+    s3Client =
+      new S3Client({
+        region: "auto",
+        endpoint:
+          `https://${accountId}.r2.cloudflarestorage.com`,
+        credentials: {
+          accessKeyId:
+            requireEnv("R2_ACCESS_KEY_ID"),
+          secretAccessKey:
+            requireEnv("R2_SECRET_ACCESS_KEY"),
+        },
+      });
+
+  }
+
+  return s3Client;
+}
+
+
+/**
+ * ============================================================
+ * HELPERS
+ * ============================================================
+ */
+
+/**
+ * Безпечне ім'я файлу.
+ */
+function toSafeFileName(
+  fileName: string
+): string {
+
+  return fileName
+    .trim()
+    .toLowerCase()
+    .replace(
+      /[^a-z0-9_-]+/g,
+      "-"
+    )
+    .replace(
+      /-+/g,
+      "-"
+    )
+    .replace(
+      /^-|-$/g,
+      ""
+    );
+}
+
+
+/**
+ * Чи існує файл у bucket.
+ */
+async function existsInR2(
+  bucket: string,
+  key: string
+): Promise<boolean> {
+
+  try {
+
+    await getS3Client().send(
+      new HeadObjectCommand({
+        Bucket: bucket,
+        Key: key,
+      })
+    );
+
+    return true;
+
+  } catch (error: any) {
+
+    const status =
+      error?.$metadata?.httpStatusCode;
+
+    if (
+      status === 404 ||
+      error?.name === "NotFound" ||
+      error?.name === "NoSuchKey"
+    ) {
+      return false;
+    }
+
+    /**
+     * Будь-яка інша помилка (доступ, мережа) —
+     * не ховаємо, бо інакше будемо думати,
+     * що файлу немає.
+     */
+    throw error;
+  }
+}
+
+
+/**
  * ============================================================
  * SAVE PRODUCT IMAGE
  * ============================================================
  *
- * Завантажує зображення постачальника.
+ * Якщо файл уже є в R2 — повторно не завантажуємо.
  *
- * Якщо зображення менше 400×400 —
- * воно НЕ зберігається.
- *
- * Якщо зображення 400×400 або більше:
- *
- * WEBP:
- *   → зберігаємо оригінальний buffer
- *
- * Інший формат:
- *   → конвертуємо у WebP
+ * Якщо зображення менше 400×400 — НЕ зберігається.
  *
  * @returns
  *
- * /products/example.webp
+ * https://img.hitmarket.in.ua/products/example.webp
  *
  * або
  *
@@ -107,18 +211,57 @@ export async function saveProductImage(
   fileName: string
 ): Promise<string | null> {
 
+  const bucket =
+    requireEnv("R2_BUCKET");
+
+  const publicBaseUrl =
+    requireEnv("R2_PUBLIC_URL")
+      .replace(/\/+$/, "");
+
+
   /**
    * ----------------------------------------------------------
-   * Директорія
+   * KEY / PUBLIC URL
    * ----------------------------------------------------------
    */
 
-  await mkdir(
-    PRODUCTS_DIR,
-    {
-      recursive: true,
-    }
-  );
+  const safeFileName =
+    toSafeFileName(fileName);
+
+  if (!safeFileName) {
+
+    throw new Error(
+      `Invalid image file name: "${fileName}"`
+    );
+
+  }
+
+  const key =
+    `${R2_PREFIX}/${safeFileName}.webp`;
+
+  const publicUrl =
+    `${publicBaseUrl}/${key}`;
+
+
+  /**
+   * ----------------------------------------------------------
+   * ALREADY UPLOADED?
+   * ----------------------------------------------------------
+   */
+
+  if (
+    await existsInR2(
+      bucket,
+      key
+    )
+  ) {
+
+    console.log(
+      `⏭️ Already in R2: ${key}`
+    );
+
+    return publicUrl;
+  }
 
 
   /**
@@ -146,29 +289,16 @@ export async function saveProductImage(
   }
 
 
-  /**
-   * ----------------------------------------------------------
-   * BUFFER
-   * ----------------------------------------------------------
-   */
-
-  const arrayBuffer =
-    await response.arrayBuffer();
-
   const inputBuffer =
-    Buffer.from(arrayBuffer);
+    Buffer.from(
+      await response.arrayBuffer()
+    );
 
 
   /**
    * ----------------------------------------------------------
    * IMAGE METADATA
    * ----------------------------------------------------------
-   *
-   * Визначаємо:
-   *
-   * - width
-   * - height
-   * - format
    */
 
   const metadata =
@@ -193,18 +323,10 @@ export async function saveProductImage(
    * MINIMUM SIZE CHECK
    * ----------------------------------------------------------
    *
-   * Пропускаємо зображення,
-   * якщо хоча б одна сторона менша за 400.
-   *
-   * Наприклад:
-   *
    * 399×500  → skip
    * 500×399  → skip
-   * 300×300  → skip
-   *
    * 400×400  → OK
    * 1200×630 → OK
-   * 800×600  → OK
    */
 
   if (
@@ -218,91 +340,58 @@ export async function saveProductImage(
       `(minimum ${MIN_IMAGE_WIDTH}×${MIN_IMAGE_HEIGHT})`
     );
 
-
     return null;
   }
 
 
   /**
    * ----------------------------------------------------------
-   * SAFE FILE NAME
-   * ----------------------------------------------------------
-   */
-
-  const safeFileName =
-    fileName
-      .trim()
-      .toLowerCase()
-      .replace(
-        /[^a-z0-9_-]+/g,
-        "-"
-      )
-      .replace(
-        /-+/g,
-        "-"
-      )
-      .replace(
-        /^-|-$/g,
-        ""
-      );
-
-
-  const finalFileName =
-    `${safeFileName}.webp`;
-
-
-  const outputPath =
-    path.join(
-      PRODUCTS_DIR,
-      finalFileName
-    );
-
-
-  /**
-   * ----------------------------------------------------------
-   * WEBP
+   * RESIZE + WEBP
    * ----------------------------------------------------------
    *
-   * Якщо постачальник вже дає WebP —
-   * не перекодовуємо.
+   * Усі зображення (навіть якщо вже WebP) зменшуються
+   * до MAX_IMAGE_WIDTH і перекодовуються — інакше великі
+   * оригінали постачальника знову роздують сховище.
+   *
+   * rotate() враховує EXIF-орієнтацію.
    */
 
-  if (
-    metadata.format === "webp"
-  ) {
-
-    await writeFile(
-      outputPath,
-      inputBuffer
-    );
-
-
-    console.log(
-      `✅ Saved WebP: ${outputPath}`
-    );
-
-
-    return `/products/${finalFileName}`;
-  }
+  const outputBuffer =
+    await sharp(inputBuffer)
+      .rotate()
+      .resize({
+        width: MAX_IMAGE_WIDTH,
+        withoutEnlargement: true,
+      })
+      .webp({
+        quality: WEBP_QUALITY,
+      })
+      .toBuffer();
 
 
   /**
    * ----------------------------------------------------------
-   * CONVERT TO WEBP
+   * UPLOAD TO R2
    * ----------------------------------------------------------
    */
 
-  await sharp(inputBuffer)
-    .webp({
-      quality: 85,
+  await getS3Client().send(
+    new PutObjectCommand({
+      Bucket: bucket,
+      Key: key,
+      Body: outputBuffer,
+      ContentType: "image/webp",
+      CacheControl:
+        "public, max-age=31536000, immutable",
     })
-    .toFile(outputPath);
-
-
-  console.log(
-    `✅ Converted to WebP: ${outputPath}`
   );
 
 
-  return `/products/${finalFileName}`;
+  console.log(
+    `✅ Uploaded to R2: ${key} ` +
+    `(${Math.round(outputBuffer.length / 1024)} KB)`
+  );
+
+
+  return publicUrl;
 }
