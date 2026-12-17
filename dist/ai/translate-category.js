@@ -26,7 +26,7 @@ async function translateCategoryName(categoryName) {
     }
     console.log(`🤖 Translating category: "${name}"`);
     const response = await openai.responses.create({
-        model: "gpt-5-mini",
+        model: process.env.OPENAI_MODEL || "gpt-6-luna",
         input: [
             {
                 role: "system",

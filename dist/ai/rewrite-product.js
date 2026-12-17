@@ -922,7 +922,7 @@ SOURCE PARAMETERS потрібно зберегти
      */
     console.log("🤖 Generating complete product config...");
     const response = await openai.responses.create({
-        model: "gpt-5-nano",
+        model: process.env.OPENAI_MODEL || "gpt-6-luna",
         input: [
             {
                 role: "system",
