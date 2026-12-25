@@ -1282,6 +1282,7 @@ function normalizeUnit(
     "миллиампер-час": "mah",
     "мА/ч": "mah",
     "мА/г": "mah",
+    "мА·год": "mah",
   };
 
 
